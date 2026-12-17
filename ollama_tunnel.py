@@ -233,6 +233,45 @@ def espera_api(porta: int, timeout: float) -> bool:
     return False
 
 
+def origem_externa_bloqueada(porta: int) -> bool:
+    """Testa se o Ollama devolve 403 para requisições com Origin externo.
+
+    O Ollama só aceita, por padrão, Origin de localhost. Ao chamar a API pela
+    URL do túnel Cloudflare, o navegador envia Origin: https://xxx.trycloudflare.com
+    e o cloudflared repassa o cabeçalho — daí o erro 403. A correção é iniciar
+    o servidor com OLLAMA_ORIGINS=*.
+    """
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{porta}/api/version",
+        headers={"Origin": "https://teste.trycloudflare.com"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5):
+            return False
+    except urllib.error.HTTPError as e:
+        return e.code == 403
+    except Exception:
+        return False
+
+
+def testa_tunnel(url: str):
+    """Teste best-effort da URL pública sem cabeçalho Origin.
+
+    Devolve None se está OK, ou uma descrição do problema.
+    """
+    try:
+        req = urllib.request.Request(
+            url.rstrip("/") + "/api/version",
+            headers={"User-Agent": "ollama_tunnel.py"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return None if r.status == 200 else f"HTTP {r.status}"
+    except urllib.error.HTTPError as e:
+        return f"HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001
+        return str(e)
+
+
 # --------------------------------------------------------------------------
 # Modelos do Hugging Face (GGUF)
 # --------------------------------------------------------------------------
@@ -455,10 +494,13 @@ def main() -> int:
     # 1) servidor do Ollama
     if not espera_api(args.porta, timeout=10):
         log("Iniciando 'ollama serve'...")
+        env = dict(os.environ)
+        env["OLLAMA_ORIGINS"] = "*"  # permite chamadas cross-origin (navegador via túnel)
         serve = subprocess.Popen(
             [ollama, "serve"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
             creationflags=_flags(),
         )
         estado["serve"] = serve
@@ -467,6 +509,22 @@ def main() -> int:
             return 1
     else:
         log("O Ollama já estava rodando; não iniciei um novo servidor.")
+
+    # 1b) diagnóstico: o Ollama bloqueia chamadas com Origin externo (erro 403)?
+    if origem_externa_bloqueada(args.porta):
+        log("")
+        log("AVISO: o Ollama está devolvendo 403 para requisições com o cabeçalho")
+        log("'Origin' de fora de localhost — é isso que causa o erro ao chamar a API")
+        log("pela URL do túnel usando navegador/fetch.")
+        if "serve" in estado:
+            log("Este script iniciou o servidor com OLLAMA_ORIGINS=*, então isso não")
+            log("deveria acontecer. Reinicie o script se o erro persistir.")
+        else:
+            log("O servidor atual foi iniciado sem OLLAMA_ORIGINS (provavelmente pelo")
+            log("app do Ollama). Para corrigir, no PowerShell:")
+            log('  [Environment]::SetEnvironmentVariable("OLLAMA_ORIGINS", "*", "User")')
+            log("Depois feche o Ollama (ícone da bandeja) e rode este script de novo.")
+        log("")
 
     # 2) modelo + túnel, ao mesmo tempo
     resultado: dict = {}
@@ -501,6 +559,15 @@ def main() -> int:
             log("Exemplo de uso:")
             print(" ", exemplo)
             print()
+
+            # teste best-effort da URL pública (requisição sem Origin)
+            time.sleep(2)
+            problema = testa_tunnel(url)
+            if problema is None:
+                log("Teste via túnel: OK (chamadas sem Origin passam).")
+            else:
+                log(f"Aviso: teste via túnel falhou ({problema}). Lembre-se que a URL")
+                log("muda a cada execução — use a desta execução.")
         else:
             log("AVISO: não capturei a URL do túnel. Veja os logs acima.")
 
