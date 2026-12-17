@@ -36,6 +36,14 @@ até você pressionar Ctrl+C.
 
 Obs.: downloads do Hugging Face podem ser retomados — se a conexão
 cair no meio, é só rodar o script de novo.
+
+Obs.: após o 'ollama create', o GGUF original é apagado automaticamente
+(o Ollama guarda sua própria cópia em OLLAMA_MODELS, evitando
+duplicação em disco). Use --manter-gguf para preservar o arquivo.
+
+Obs.: o modelo é "aquecido" (carregado em memória) após o download e o
+OLLAMA_KEEP_ALIVE=-1 é definido, evitando o erro 524 da Cloudflare
+(timeout de 100 s) na primeira chamada pelo túnel.
 """
 
 from __future__ import annotations
@@ -349,7 +357,10 @@ def configurar_systemd_ollama(args) -> bool:
     Necessário quando o Ollama roda como serviço: variáveis de ambiente não
     podem ser injetadas de fora, precisam estar na própria unidade.
     """
-    envs = ['Environment="OLLAMA_ORIGINS=*"']
+    envs = [
+        'Environment="OLLAMA_ORIGINS=*"',
+        'Environment="OLLAMA_KEEP_ALIVE=-1"',  # modelo fica carregado; evita 524 por cold start
+    ]
     pasta_models = None
     if args.ollama_models:
         pasta_models = resolve_caminho(args.ollama_models)
@@ -525,16 +536,53 @@ def _prepara_modelo_hf(ollama: str, args, resultado: dict) -> None:
             "'ollama create' falhou. Se o erro mencionar arquitetura desconhecida, "
             "atualize o Ollama para a versão mais recente."
         )
-    log(f"Modelo '{nome_local}' criado. Arquivo fonte: {destino}")
-    log("(O Ollama guarda cópias próprias em OLLAMA_MODELS; a pasta de download")
-    log(" pode ser limpa depois de testar o modelo, se precisar de espaço.)")
     resultado["modelo_ok"] = True
     resultado["nome_final"] = nome_local
+
+    # O `ollama create` copia o GGUF para o armazenamento interno do Ollama
+    # (OLLAMA_MODELS, blobs por digest). Apagar o arquivo original evita a
+    # duplicação em disco — o modelo continua funcionando normalmente.
+    if args.manter_gguf:
+        log(f"Modelo '{nome_local}' criado. GGUF original mantido em: {destino}")
+    else:
+        try:
+            gb = destino.stat().st_size / 1e9
+            destino.unlink()
+            log(f"Modelo '{nome_local}' criado no Ollama.")
+            log(f"GGUF original apagado ({gb:.1f} GB liberados); "
+                "restou só a cópia do Ollama.")
+        except OSError as e:
+            log(f"AVISO: o modelo foi criado, mas não consegui apagar {destino}: {e}")
 
 
 # --------------------------------------------------------------------------
 # Tarefas em paralelo: baixar modelo + abrir túnel
 # --------------------------------------------------------------------------
+
+def aquecer_modelo(args, porta: int, resultado: dict) -> None:
+    """Faz uma requisição local para carregar o modelo em memória.
+
+    A primeira requisição de um modelo frio pode levar vários minutos
+    (carregamento de dezenas de GB). A borda da Cloudflare corta conexões
+    sem resposta aos 100 s (erro 524) — aquecendo localmente, as chamadas
+    pelo túnel encontram o modelo já carregado.
+    """
+    nome = resultado.get("nome_final") or args.modelo
+    log(f"Aquecendo o modelo '{nome}' (carregando em memória; pode demorar)...")
+    corpo = json.dumps({"model": nome, "prompt": "olá", "stream": False}).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{porta}/api/generate",
+        data=corpo,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=1800) as r:
+            r.read()
+        log("Modelo carregado em memória; chamadas pelo túnel não vão mais "
+            "dar 524 por carregamento a frio.")
+    except Exception as e:  # noqa: BLE001
+        log(f"AVISO: aquecimento falhou ({e}); o primeiro acesso ainda pode demorar.")
+
 
 def baixa_modelo(ollama: str, args, resultado: dict) -> None:
     """Baixa o modelo: do catálogo do Ollama (pull) ou do Hugging Face."""
@@ -550,6 +598,9 @@ def baixa_modelo(ollama: str, args, resultado: dict) -> None:
         resultado["modelo_ok"] = False
         resultado["modelo_erro"] = str(e)
         log(f"Erro no download do modelo: {e}")
+        return
+    if resultado.get("modelo_ok"):
+        aquecer_modelo(args, args.porta, resultado)
 
 
 def inicia_tunnel(cloudflared: str, porta: int, resultado: dict, estado: dict) -> None:
@@ -625,6 +676,10 @@ def main() -> int:
                         help="pasta onde o Ollama guarda os modelos (OLLAMA_MODELS); "
                              "no Linux é aplicada também via systemd; aceita ~/... e "
                              "caminhos absolutos")
+    parser.add_argument("--manter-gguf", action="store_true",
+                        help="não apaga o GGUF baixado depois do 'ollama create' "
+                             "(por padrão o arquivo original é removido, já que o "
+                             "Ollama guarda sua própria cópia em OLLAMA_MODELS)")
     args = parser.parse_args()
 
     log(f"Sistema detectado: {SO}")
@@ -648,6 +703,7 @@ def main() -> int:
             log("Iniciando 'ollama serve'...")
             env = dict(os.environ)
             env["OLLAMA_ORIGINS"] = "*"  # permite chamadas cross-origin (navegador via túnel)
+            env["OLLAMA_KEEP_ALIVE"] = "-1"  # modelo fica carregado; evita 524 por cold start
             if args.ollama_models:
                 pasta_ollama = resolve_caminho(args.ollama_models)
                 pasta_ollama.mkdir(parents=True, exist_ok=True)
@@ -674,12 +730,15 @@ def main() -> int:
         log("Para mover o armazenamento do Ollama em execução, defina a variável de")
         log("ambiente OLLAMA_MODELS e reinicie o Ollama.")
 
-    # 1b) diagnóstico/configuração: Origin externo (403) e OLLAMA_MODELS via systemd
+    # 1b) diagnóstico/configuração: Origin externo (403), keep-alive e modelos via systemd
     if "serve" not in estado and systemd_ollama:
+        env_atual = env_systemd_ollama()
         falta = origem_externa_bloqueada(args.porta)
+        if "OLLAMA_KEEP_ALIVE" not in env_atual:
+            falta = True  # sem keep-alive, o modelo descarrega e o túnel dá 524
         if not falta and args.ollama_models:
             pasta = resolve_caminho(args.ollama_models)
-            if f"OLLAMA_MODELS={pasta}" not in env_systemd_ollama():
+            if f"OLLAMA_MODELS={pasta}" not in env_atual:
                 falta = True
         if falta:
             if configurar_systemd_ollama(args):
