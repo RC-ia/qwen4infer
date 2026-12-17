@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
+r"""
 ollama_tunnel.py
 ================
 
@@ -11,6 +11,7 @@ através de um túnel rápido do Cloudflare — tudo em paralelo.
 Requisitos:
     - Python 3.8+ (somente biblioteca padrão, nada a instalar)
     - Internet
+    - Linux: systemd e sudo (o script configura o serviço automaticamente)
 
 Uso:
     # modelo do catálogo do Ollama:
@@ -25,6 +26,9 @@ Uso:
 
     # salvando em outro disco/pasta (download E armazenamento do Ollama):
     python ollama_tunnel.py --hf AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF --pasta D:\modelos --ollama-models D:\ollama
+
+    # no Linux (caminhos estilo /home/..., com ou sem sudo):
+    python3 ollama_tunnel.py --hf AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF --pasta /home/usuario/modelos --ollama-models /home/usuario/ollama-modelos
 
 Ao final, o script imprime a URL pública (algo como
 https://palavras-aleatorias.trycloudflare.com) e continua rodando
@@ -74,6 +78,35 @@ def comando_existe(nome: str) -> bool:
 def _flags() -> int:
     """No Windows, evita abrir janelas extras de console."""
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _e_root() -> bool:
+    """True se o processo atual é root (Linux/macOS)."""
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _sudo_args(cmd: list) -> list:
+    """Prefixa o comando com sudo quando necessário (POSIX, não-root)."""
+    if SO == "Windows" or _e_root():
+        return cmd
+    if shutil.which("sudo"):
+        return ["sudo"] + cmd
+    return cmd
+
+
+def resolve_caminho(arg: str) -> Path:
+    """Normaliza um caminho de pasta em qualquer estilo.
+
+    Aceita caminhos Linux (/home/..., ~/..., relativos), Windows (C:\\...,
+    D:/...) e mistos. No Windows, um caminho iniciado por '/' fica relativo
+    à unidade atual; no Linux o estilo '/' é nativo.
+    """
+    arg = arg.strip().strip('"').strip("'")
+    p = Path(arg).expanduser()
+    try:
+        return p.resolve()
+    except OSError:
+        return Path(os.path.abspath(str(p)))
 
 
 def download(url: str, destino: Path) -> None:
@@ -185,16 +218,22 @@ def instala_ollama() -> str:
         raise RuntimeError("Instalação terminou, mas o executável não foi encontrado.")
 
     if SO == "Linux":
+        if not _e_root() and not shutil.which("sudo"):
+            log("AVISO: sem root e sem sudo; a instalação pode falhar.")
         if comando_existe("curl"):
-            subprocess.run("curl -fsSL https://ollama.com/install.sh | sh", shell=True, check=False)
+            sh = "sudo sh" if not _e_root() and shutil.which("sudo") else "sh"
+            subprocess.run(f"curl -fsSL https://ollama.com/install.sh | {sh}", shell=True, check=False)
         else:
             script = ARQ / "install_ollama.sh"
             urllib.request.urlretrieve("https://ollama.com/install.sh", script)
-            subprocess.run(["bash", str(script)], check=False)
+            subprocess.run(_sudo_args(["bash", str(script)]), check=False)
         achado = _procura_ollama()
         if achado:
             return achado
-        raise RuntimeError("Instalação terminou, mas o executável não foi encontrado.")
+        raise RuntimeError(
+            "Instalação terminou, mas o executável não foi encontrado. "
+            "No Linux, rode como root (ex.: sudo python3 ollama_tunnel.py ...)."
+        )
 
     # macOS
     zip_path = ARQ / "Ollama-darwin.zip"
@@ -273,6 +312,75 @@ def testa_tunnel(url: str):
         return f"HTTP {e.code}"
     except Exception as e:  # noqa: BLE001
         return str(e)
+
+
+# --------------------------------------------------------------------------
+# Serviço do Ollama no Linux (systemd)
+# --------------------------------------------------------------------------
+
+def ollama_unit_existe() -> bool:
+    """True se existe a unidade systemd 'ollama.service'."""
+    if SO != "Linux" or not shutil.which("systemctl"):
+        return False
+    r = subprocess.run(["systemctl", "list-unit-files", "ollama.service"],
+                       capture_output=True, text=True)
+    return "ollama.service" in (r.stdout or "")
+
+
+def env_systemd_ollama() -> str:
+    """Retorna a saída de 'systemctl show ollama -p Environment'."""
+    r = subprocess.run(["systemctl", "show", "ollama", "--property=Environment"],
+                       capture_output=True, text=True)
+    return r.stdout or ""
+
+
+def usuario_servico_ollama():
+    """Usuário configurado no serviço (ex.: 'ollama'), ou None."""
+    r = subprocess.run(["systemctl", "show", "ollama", "--property=User"],
+                       capture_output=True, text=True)
+    texto = (r.stdout or "").strip()
+    valor = texto.split("=", 1)[-1].strip() if "=" in texto else ""
+    return valor or None
+
+
+def configurar_systemd_ollama(args) -> bool:
+    """Grava um drop-in do systemd com OLLAMA_ORIGINS (e OLLAMA_MODELS) e reinicia.
+
+    Necessário quando o Ollama roda como serviço: variáveis de ambiente não
+    podem ser injetadas de fora, precisam estar na própria unidade.
+    """
+    envs = ['Environment="OLLAMA_ORIGINS=*"']
+    pasta_models = None
+    if args.ollama_models:
+        pasta_models = resolve_caminho(args.ollama_models)
+        if not pasta_models.exists():
+            subprocess.run(_sudo_args(["mkdir", "-p", str(pasta_models)]), check=False)
+        envs.append(f'Environment="OLLAMA_MODELS={pasta_models}"')
+
+    diretorio = Path("/etc/systemd/system/ollama.service.d")
+    override = diretorio / "override.conf"
+    conteudo = "[Service]\n" + "\n".join(envs) + "\n"
+
+    log("Configurando o serviço systemd do Ollama (pode pedir senha de sudo)...")
+    subprocess.run(_sudo_args(["mkdir", "-p", str(diretorio)]), check=False)
+    r = subprocess.run(_sudo_args(["tee", str(override)]),
+                       input=conteudo, text=True, capture_output=True)
+    if r.returncode != 0:
+        log("Não consegui escrever /etc/systemd/system/ollama.service.d/override.conf.")
+        return False
+
+    # o serviço costuma rodar com usuário dedicado; dar posse da pasta de modelos
+    usuario = usuario_servico_ollama()
+    if pasta_models is not None and usuario and usuario != "root":
+        subprocess.run(_sudo_args(["chown", "-R", f"{usuario}:", str(pasta_models)]), check=False)
+
+    subprocess.run(_sudo_args(["systemctl", "daemon-reload"]), check=False)
+    r = subprocess.run(_sudo_args(["systemctl", "restart", "ollama"]), check=False)
+    if r.returncode != 0:
+        log("Não consegui reiniciar o serviço 'ollama'.")
+        return False
+    log("Serviço 'ollama' reiniciado com OLLAMA_ORIGINS=*.")
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -398,7 +506,7 @@ def _prepara_modelo_hf(ollama: str, args, resultado: dict) -> None:
     resultado["nome_final"] = nome_local
 
     url = f"https://huggingface.co/{repo}/resolve/main/{caminho}"
-    pasta = Path(args.pasta).expanduser().resolve() if args.pasta else ARQ / "modelos"
+    pasta = resolve_caminho(args.pasta) if args.pasta else ARQ / "modelos"
     destino = pasta / Path(caminho).name
     baixa_com_resume(url, destino, tam)
     log(f"GGUF baixado em: {destino}")
@@ -491,11 +599,12 @@ def main() -> int:
                         help="janela de contexto num_ctx do Modelfile (padrão: 4096)")
     parser.add_argument("--pasta", default=None,
                         help="pasta onde salvar o arquivo GGUF baixado do Hugging Face "
-                             "(padrão: ./modelos; não afeta --modelo, que vai para o "
-                             "armazenamento do Ollama)")
+                             "(padrão: ./modelos; aceita estilos Linux /home/..., ~/... "
+                             "e Windows C:\\...; não afeta --modelo)")
     parser.add_argument("--ollama-models", default=None,
                         help="pasta onde o Ollama guarda os modelos (OLLAMA_MODELS); "
-                             "só vale quando o script inicia o servidor")
+                             "no Linux é aplicada também via systemd; aceita ~/... e "
+                             "caminhos absolutos")
     args = parser.parse_args()
 
     log(f"Sistema detectado: {SO}")
@@ -506,34 +615,58 @@ def main() -> int:
     estado: dict = {}
 
     # 1) servidor do Ollama
+    systemd_ollama = ollama_unit_existe()
+
     if not espera_api(args.porta, timeout=10):
-        log("Iniciando 'ollama serve'...")
-        env = dict(os.environ)
-        env["OLLAMA_ORIGINS"] = "*"  # permite chamadas cross-origin (navegador via túnel)
-        if args.ollama_models:
-            pasta_ollama = Path(args.ollama_models).expanduser().resolve()
-            pasta_ollama.mkdir(parents=True, exist_ok=True)
-            env["OLLAMA_MODELS"] = str(pasta_ollama)
-            log(f"Armazenamento do Ollama: {pasta_ollama}")
-        serve = subprocess.Popen(
-            [ollama, "serve"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            creationflags=_flags(),
-        )
-        estado["serve"] = serve
-        if not espera_api(args.porta, timeout=90):
-            log("ERRO: o Ollama não respondeu a tempo. Verifique se a porta está livre.")
-            return 1
+        subiu = False
+        if systemd_ollama:
+            log("Serviço systemd 'ollama' encontrado; garantindo que está ativo...")
+            subprocess.run(_sudo_args(["systemctl", "start", "ollama"]), check=False)
+            subiu = espera_api(args.porta, timeout=60)
+
+        if not subiu:
+            log("Iniciando 'ollama serve'...")
+            env = dict(os.environ)
+            env["OLLAMA_ORIGINS"] = "*"  # permite chamadas cross-origin (navegador via túnel)
+            if args.ollama_models:
+                pasta_ollama = resolve_caminho(args.ollama_models)
+                pasta_ollama.mkdir(parents=True, exist_ok=True)
+                env["OLLAMA_MODELS"] = str(pasta_ollama)
+                log(f"Armazenamento do Ollama: {pasta_ollama}")
+            serve = subprocess.Popen(
+                [ollama, "serve"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                creationflags=_flags(),
+            )
+            estado["serve"] = serve
+            if not espera_api(args.porta, timeout=90):
+                log("ERRO: o Ollama não respondeu a tempo. Verifique se a porta está livre.")
+                return 1
+        else:
+            log("O serviço systemd 'ollama' está ativo.")
     else:
         log("O Ollama já estava rodando; não iniciei um novo servidor.")
-        if args.ollama_models:
-            log("AVISO: --ollama-models só tem efeito quando o script inicia o servidor.")
-            log("Para mover o armazenamento do Ollama em execução, defina a variável de")
-            log("ambiente OLLAMA_MODELS e reinicie o Ollama.")
 
-    # 1b) diagnóstico: o Ollama bloqueia chamadas com Origin externo (erro 403)?
+    if args.ollama_models and "serve" not in estado and not systemd_ollama:
+        log("AVISO: --ollama-models só tem efeito quando o script inicia o servidor.")
+        log("Para mover o armazenamento do Ollama em execução, defina a variável de")
+        log("ambiente OLLAMA_MODELS e reinicie o Ollama.")
+
+    # 1b) diagnóstico/configuração: Origin externo (403) e OLLAMA_MODELS via systemd
+    if "serve" not in estado and systemd_ollama:
+        falta = origem_externa_bloqueada(args.porta)
+        if not falta and args.ollama_models:
+            pasta = resolve_caminho(args.ollama_models)
+            if f"OLLAMA_MODELS={pasta}" not in env_systemd_ollama():
+                falta = True
+        if falta:
+            if configurar_systemd_ollama(args):
+                espera_api(args.porta, timeout=60)
+            else:
+                log("Não consegui configurar o systemd automaticamente; sigo com avisos.")
+
     if origem_externa_bloqueada(args.porta):
         log("")
         log("AVISO: o Ollama está devolvendo 403 para requisições com o cabeçalho")
@@ -542,6 +675,12 @@ def main() -> int:
         if "serve" in estado:
             log("Este script iniciou o servidor com OLLAMA_ORIGINS=*, então isso não")
             log("deveria acontecer. Reinicie o script se o erro persistir.")
+        elif SO == "Linux":
+            log("Correção manual no Linux (systemd):")
+            log("  sudo systemctl edit ollama")
+            log("  [Service]")
+            log('  Environment="OLLAMA_ORIGINS=*"')
+            log("  sudo systemctl restart ollama")
         else:
             log("O servidor atual foi iniciado sem OLLAMA_ORIGINS (provavelmente pelo")
             log("app do Ollama). Para corrigir, no PowerShell:")
