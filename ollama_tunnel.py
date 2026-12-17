@@ -23,6 +23,9 @@ Uso:
     # arquivo específico dentro do repo:
     python ollama_tunnel.py --hf usuario/repo --arquivo-hf pasta/modelo.gguf --nome meu-modelo
 
+    # salvando em outro disco/pasta (download E armazenamento do Ollama):
+    python ollama_tunnel.py --hf AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF --pasta D:\modelos --ollama-models D:\ollama
+
 Ao final, o script imprime a URL pública (algo como
 https://palavras-aleatorias.trycloudflare.com) e continua rodando
 até você pressionar Ctrl+C.
@@ -395,7 +398,8 @@ def _prepara_modelo_hf(ollama: str, args, resultado: dict) -> None:
     resultado["nome_final"] = nome_local
 
     url = f"https://huggingface.co/{repo}/resolve/main/{caminho}"
-    destino = ARQ / "modelos" / Path(caminho).name
+    pasta = Path(args.pasta).expanduser().resolve() if args.pasta else ARQ / "modelos"
+    destino = pasta / Path(caminho).name
     baixa_com_resume(url, destino, tam)
     log(f"GGUF baixado em: {destino}")
 
@@ -413,6 +417,9 @@ def _prepara_modelo_hf(ollama: str, args, resultado: dict) -> None:
             "'ollama create' falhou. Se o erro mencionar arquitetura desconhecida, "
             "atualize o Ollama para a versão mais recente."
         )
+    log(f"Modelo '{nome_local}' criado. Arquivo fonte: {destino}")
+    log("(O Ollama guarda cópias próprias em OLLAMA_MODELS; a pasta de download")
+    log(" pode ser limpa depois de testar o modelo, se precisar de espaço.)")
     resultado["modelo_ok"] = True
     resultado["nome_final"] = nome_local
 
@@ -482,6 +489,13 @@ def main() -> int:
                         help="nome do modelo no Ollama (padrão: derivado do repo)")
     parser.add_argument("--ctx", type=int, default=4096,
                         help="janela de contexto num_ctx do Modelfile (padrão: 4096)")
+    parser.add_argument("--pasta", default=None,
+                        help="pasta onde salvar o arquivo GGUF baixado do Hugging Face "
+                             "(padrão: ./modelos; não afeta --modelo, que vai para o "
+                             "armazenamento do Ollama)")
+    parser.add_argument("--ollama-models", default=None,
+                        help="pasta onde o Ollama guarda os modelos (OLLAMA_MODELS); "
+                             "só vale quando o script inicia o servidor")
     args = parser.parse_args()
 
     log(f"Sistema detectado: {SO}")
@@ -496,6 +510,11 @@ def main() -> int:
         log("Iniciando 'ollama serve'...")
         env = dict(os.environ)
         env["OLLAMA_ORIGINS"] = "*"  # permite chamadas cross-origin (navegador via túnel)
+        if args.ollama_models:
+            pasta_ollama = Path(args.ollama_models).expanduser().resolve()
+            pasta_ollama.mkdir(parents=True, exist_ok=True)
+            env["OLLAMA_MODELS"] = str(pasta_ollama)
+            log(f"Armazenamento do Ollama: {pasta_ollama}")
         serve = subprocess.Popen(
             [ollama, "serve"],
             stdout=subprocess.DEVNULL,
@@ -509,6 +528,10 @@ def main() -> int:
             return 1
     else:
         log("O Ollama já estava rodando; não iniciei um novo servidor.")
+        if args.ollama_models:
+            log("AVISO: --ollama-models só tem efeito quando o script inicia o servidor.")
+            log("Para mover o armazenamento do Ollama em execução, defina a variável de")
+            log("ambiente OLLAMA_MODELS e reinicie o Ollama.")
 
     # 1b) diagnóstico: o Ollama bloqueia chamadas com Origin externo (erro 403)?
     if origem_externa_bloqueada(args.porta):
