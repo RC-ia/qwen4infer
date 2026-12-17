@@ -13,18 +13,28 @@ Requisitos:
     - Internet
 
 Uso:
+    # modelo do catálogo do Ollama:
     python ollama_tunnel.py
     python ollama_tunnel.py --modelo qwen2.5:7b
-    python ollama_tunnel.py --modelo llama3.2 --porta 11434
+
+    # modelo GGUF do Hugging Face (baixa o .gguf e registra no Ollama):
+    python ollama_tunnel.py --hf AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF --quant Q4_K_M
+
+    # arquivo específico dentro do repo:
+    python ollama_tunnel.py --hf usuario/repo --arquivo-hf pasta/modelo.gguf --nome meu-modelo
 
 Ao final, o script imprime a URL pública (algo como
 https://palavras-aleatorias.trycloudflare.com) e continua rodando
 até você pressionar Ctrl+C.
+
+Obs.: downloads do Hugging Face podem ser retomados — se a conexão
+cair no meio, é só rodar o script de novo.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import re
@@ -34,6 +44,7 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -223,17 +234,168 @@ def espera_api(porta: int, timeout: float) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Modelos do Hugging Face (GGUF)
+# --------------------------------------------------------------------------
+
+def lista_arquivos_hf(repo: str) -> list:
+    """Lista os arquivos de um repo do Hugging Face: [(caminho, tamanho), ...]."""
+    url = f"https://huggingface.co/api/models/{repo}/tree/main?recursive=true"
+    with urllib.request.urlopen(url, timeout=60) as r:
+        dados = json.load(r)
+    arquivos = []
+    for e in dados:
+        if e.get("type") != "file":
+            continue
+        tam = (e.get("lfs") or {}).get("size") or e.get("size") or 0
+        arquivos.append((e["path"], int(tam)))
+    return arquivos
+
+
+def resolve_arquivo_hf(repo: str, quant: str, arquivo_hf: str | None) -> tuple:
+    """Descobre qual arquivo GGUF baixar. Devolve (caminho, tamanho).
+
+    Prefere arquivos ÚNICOS (o Ollama não suporta GGUF dividido em shards).
+    """
+    arquivos = lista_arquivos_hf(repo)
+
+    if arquivo_hf:
+        for caminho, tam in arquivos:
+            if caminho == arquivo_hf or caminho.endswith("/" + arquivo_hf):
+                return caminho, tam
+        raise RuntimeError(f"Arquivo '{arquivo_hf}' não encontrado no repo '{repo}'.")
+
+    q = quant.upper().replace("_", "").replace("-", "")
+    simples: list = []
+    divididos: list = []
+    for caminho, tam in arquivos:
+        nome = caminho.lower()
+        if not nome.endswith(".gguf") or "mmproj" in nome or "lora" in nome:
+            continue
+        if q in nome.upper().replace("_", "").replace("-", ""):
+            if "-0000" in nome and "-of-0000" in nome:
+                divididos.append((caminho, tam))
+            else:
+                simples.append((caminho, tam))
+
+    if simples:
+        simples.sort(key=lambda x: len(x[0]))
+        return simples[0]
+
+    if divididos:
+        nomes = "\n  ".join(c for c, _ in divididos)
+        raise RuntimeError(
+            f"Só existem shards divididos para '{quant}' neste repo:\n  {nomes}\n"
+            "O Ollama não suporta GGUF dividido em partes. Use o llama.cpp "
+            "(abrindo o shard 1) ou escolha outra quantização com arquivo único."
+        )
+
+    raise RuntimeError(
+        f"Nenhum GGUF com '{quant}' encontrado no repo '{repo}'. "
+        "Use --arquivo-hf para indicar o arquivo exato."
+    )
+
+
+def baixa_com_resume(url: str, destino: Path, tamanho_esperado: int = 0) -> None:
+    """Baixa um arquivo grande com suporte a continuar download interrompido."""
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    existente = destino.stat().st_size if destino.exists() else 0
+
+    req = urllib.request.Request(url, headers={"User-Agent": "ollama_tunnel.py"})
+    if existente > 0:
+        req.add_header("Range", f"bytes={existente}-")
+        log(f"Retomando download a partir de {existente / 1e9:.2f} GB...")
+
+    try:
+        r = urllib.request.urlopen(req, timeout=60)
+    except urllib.error.HTTPError as e:
+        if e.code == 416 and existente > 0:
+            log("Arquivo já está completo; pulando download.")
+            return
+        raise
+
+    with r:
+        if existente > 0 and r.status == 206:
+            modo, base = "ab", existente
+        else:
+            modo, base = "wb", 0
+        total = base + int(r.headers.get("Content-Length") or 0)
+
+        lido = base
+        ultimo = 0.0
+        with open(destino, modo) as f:
+            while True:
+                bloco = r.read(4 * 1024 * 1024)
+                if not bloco:
+                    break
+                f.write(bloco)
+                lido += len(bloco)
+                agora = time.time()
+                if agora - ultimo >= 1.0:
+                    ultimo = agora
+                    pct = lido * 100.0 / total if total else 0.0
+                    sys.stdout.write(f"\r  [{pct:5.1f}%] {lido / 1e9:.2f} / {total / 1e9:.2f} GB   ")
+                    sys.stdout.flush()
+        sys.stdout.write("\n")
+
+    final = destino.stat().st_size
+    if tamanho_esperado and final < tamanho_esperado:
+        raise RuntimeError(
+            f"Download incompleto: {final:,} de {tamanho_esperado:,} bytes. "
+            "Rode o script de novo para continuar de onde parou."
+        )
+
+
+def _prepara_modelo_hf(ollama: str, args, resultado: dict) -> None:
+    repo = args.hf
+    log(f"Consultando o Hugging Face: {repo}")
+    caminho, tam = resolve_arquivo_hf(repo, args.quant, args.arquivo_hf)
+    log(f"Arquivo escolhido: {caminho} ({tam / 1e9:.2f} GB)")
+
+    nome_local = args.nome or Path(repo).name.lower()
+    nome_local = re.sub(r"[^a-z0-9._-]", "-", nome_local)
+    resultado["nome_final"] = nome_local
+
+    url = f"https://huggingface.co/{repo}/resolve/main/{caminho}"
+    destino = ARQ / "modelos" / Path(caminho).name
+    baixa_com_resume(url, destino, tam)
+    log(f"GGUF baixado em: {destino}")
+
+    modelfile = ARQ / "Modelfile"
+    caminho_slash = str(destino).replace(chr(92), "/")  # barras normais no Windows
+    conteudo = f'FROM "{caminho_slash}"\n'
+    if args.ctx:
+        conteudo += f"PARAMETER num_ctx {args.ctx}\n"
+    modelfile.write_text(conteudo, encoding="utf-8")
+
+    log(f"Criando o modelo '{nome_local}' no Ollama (pode demorar)...")
+    proc = subprocess.run([ollama, "create", nome_local, "-f", str(modelfile)])
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "'ollama create' falhou. Se o erro mencionar arquitetura desconhecida, "
+            "atualize o Ollama para a versão mais recente."
+        )
+    resultado["modelo_ok"] = True
+    resultado["nome_final"] = nome_local
+
+
+# --------------------------------------------------------------------------
 # Tarefas em paralelo: baixar modelo + abrir túnel
 # --------------------------------------------------------------------------
 
-def baixa_modelo(ollama: str, modelo: str, resultado: dict) -> None:
-    log(f"Baixando o modelo '{modelo}' (pode levar alguns minutos)...")
+def baixa_modelo(ollama: str, args, resultado: dict) -> None:
+    """Baixa o modelo: do catálogo do Ollama (pull) ou do Hugging Face."""
     try:
-        proc = subprocess.run([ollama, "pull", modelo])
-        resultado["modelo_ok"] = proc.returncode == 0
+        if args.hf:
+            _prepara_modelo_hf(ollama, args, resultado)
+        else:
+            log(f"Baixando o modelo '{args.modelo}' (pode levar alguns minutos)...")
+            proc = subprocess.run([ollama, "pull", args.modelo])
+            resultado["modelo_ok"] = proc.returncode == 0
+            resultado["nome_final"] = args.modelo
     except Exception as e:  # noqa: BLE001
         resultado["modelo_ok"] = False
         resultado["modelo_erro"] = str(e)
+        log(f"Erro no download do modelo: {e}")
 
 
 def inicia_tunnel(cloudflared: str, porta: int, resultado: dict, estado: dict) -> None:
@@ -270,6 +432,17 @@ def main() -> int:
                         help="modelo do Ollama para baixar (padrão: llama3.2:3b)")
     parser.add_argument("--porta", type=int, default=11434,
                         help="porta do Ollama (padrão: 11434)")
+    parser.add_argument("--hf", metavar="REPO", default=None,
+                        help="baixa um GGUF do Hugging Face em vez do catálogo "
+                             "do Ollama (ex.: AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF)")
+    parser.add_argument("--quant", default="Q4_K_M",
+                        help="quantização procurada no repo HF (padrão: Q4_K_M)")
+    parser.add_argument("--arquivo-hf", default=None,
+                        help="caminho exato do arquivo GGUF dentro do repo (ignora --quant)")
+    parser.add_argument("--nome", default=None,
+                        help="nome do modelo no Ollama (padrão: derivado do repo)")
+    parser.add_argument("--ctx", type=int, default=4096,
+                        help="janela de contexto num_ctx do Modelfile (padrão: 4096)")
     args = parser.parse_args()
 
     log(f"Sistema detectado: {SO}")
@@ -298,7 +471,7 @@ def main() -> int:
     # 2) modelo + túnel, ao mesmo tempo
     resultado: dict = {}
     t_modelo = threading.Thread(
-        target=baixa_modelo, args=(ollama, args.modelo, resultado), daemon=True
+        target=baixa_modelo, args=(ollama, args, resultado), daemon=True
     )
     t_tunnel = threading.Thread(
         target=inicia_tunnel, args=(cloudflared, args.porta, resultado, estado), daemon=True
@@ -313,6 +486,7 @@ def main() -> int:
             time.sleep(0.5)
 
         url = resultado.get("url")
+        nome_final = resultado.get("nome_final", args.modelo)
         if url:
             print()
             log("=" * 62)
@@ -322,7 +496,7 @@ def main() -> int:
             log("=" * 62)
             exemplo = (
                 f"curl {url}/api/generate "
-                f"-d '{{\"model\": \"{args.modelo}\", \"prompt\": \"Olá, tudo bem?\"}}'"
+                f"-d '{{\"model\": \"{nome_final}\", \"prompt\": \"Olá, tudo bem?\"}}'"
             )
             log("Exemplo de uso:")
             print(" ", exemplo)
@@ -332,10 +506,11 @@ def main() -> int:
 
         # espera o download do modelo terminar
         t_modelo.join()
+        nome_final = resultado.get("nome_final", args.modelo)
         if resultado.get("modelo_ok"):
-            log(f"Modelo '{args.modelo}' baixado com sucesso.")
+            log(f"Modelo '{nome_final}' pronto para uso.")
         else:
-            log(f"AVISO: falha ao baixar o modelo '{args.modelo}'.")
+            log(f"AVISO: falha ao baixar o modelo '{nome_final}'.")
 
         log("Tudo rodando! Pressione Ctrl+C para parar o túnel e o servidor.")
         while True:
