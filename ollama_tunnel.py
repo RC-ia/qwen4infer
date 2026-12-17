@@ -553,17 +553,37 @@ def baixa_modelo(ollama: str, args, resultado: dict) -> None:
 
 
 def inicia_tunnel(cloudflared: str, porta: int, resultado: dict, estado: dict) -> None:
-    cmd = [cloudflared, "tunnel", "--url", f"http://localhost:{porta}"]
+    # O Ollama (bind 127.0.0.1) devolve 403 quando o cabeçalho Host da
+    # requisição não é local (proteção DNS-rebinding, server/routes.go).
+    # O cloudflared repassaria o Host original (xxx.trycloudflare.com);
+    # --http-host-header reescreve o Host para "localhost" e resolve o 403.
+    url_servico = f"http://localhost:{porta}"
+    cmd_com_flag = [cloudflared, "tunnel", "--url", url_servico,
+                    "--http-host-header", "localhost"]
+    cmd_simples = [cloudflared, "tunnel", "--url", url_servico]
+
+    def popen(cmd):
+        return subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_flags(),
+        )
+
     log("Iniciando o túnel rápido do Cloudflare...")
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=_flags(),
-    )
+    proc = popen(cmd_com_flag)
+    time.sleep(2)
+    if proc.poll() is not None:
+        # terminou na hora: versões antigas podem não conhecer a flag
+        resto = proc.stdout.read()
+        if resto:
+            print(resto, flush=True)
+        log("Tentando o túnel sem --http-host-header (flag pode não ser suportada)...")
+        proc = popen(cmd_simples)
+
     estado["tunel"] = proc
     for linha in proc.stdout:
         print(linha.rstrip(), flush=True)
